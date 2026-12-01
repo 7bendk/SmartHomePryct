@@ -21,7 +21,6 @@ class IROptimizer:
                 and optimized[-1].args[0] == instr.args[0]
             ):
                 prev = optimized[-1]
-                device = instr.args[0]
 
                 # Optimización 1: Eliminación de instrucciones redundantes
                 if prev.args[1] == instr.args[1]:

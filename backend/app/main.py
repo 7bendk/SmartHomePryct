@@ -39,6 +39,7 @@ def seed_devices():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _ = app
     Base.metadata.create_all(bind=engine)
     seed_devices()
     yield
@@ -83,6 +84,11 @@ def save_symbol_table_to_db(db: Session, table: dict):
         if device:
             device.state = str(info["estado"])
     db.commit()
+
+
+@app.get("/api/health")
+def healthcheck():
+    return {"status": "ok"}
 
 
 @app.get("/api/devices")

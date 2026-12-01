@@ -2,5 +2,11 @@ __pycache__/
 *.pyc
 .env
 venv/
+.venv/
 
 *.db
+node_modules/
+dist/
+
+frontend/node_modules/
+frontend/dist/
