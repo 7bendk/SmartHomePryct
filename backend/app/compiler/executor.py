@@ -10,6 +10,7 @@ class VirtualMachine:
         outputs: List[str] = []
         notifications: List[str] = []
         emails: List[Dict[str, str]] = []
+        written_devices: set[str] = set()
 
         # Mapear etiquetas para los saltos condicionales
         labels = {
@@ -27,6 +28,7 @@ class VirtualMachine:
             if instr.op == "SET_STATE":
                 device, new_state = instr.args
                 self.symbol_table[device]["estado"] = new_state
+                written_devices.add(device)
                 outputs.append(f"{device} actualizado a {new_state}.")
 
             elif instr.op == "GET_STATE":
@@ -73,6 +75,7 @@ class VirtualMachine:
             "resultados": outputs,
             "notificaciones": notifications,
             "correos": emails,
+            "dispositivos_escritos": sorted(written_devices),
             "estado_dispositivos": {
                 k: v["estado"] for k, v in self.symbol_table.items()
             },

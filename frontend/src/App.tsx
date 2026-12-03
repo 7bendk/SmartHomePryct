@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, errorMessage, requestJson } from "./api";
+import HistoryPanel from "./HistoryPanel";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
@@ -27,14 +29,6 @@ interface ExecuteResponse {
   optimizations?: string[];
   results?: string[];
   devices: Device[];
-}
-
-interface HistoryItem {
-  id: number;
-  command: string;
-  success: boolean;
-  output: string;
-  created_at: string;
 }
 
 interface NotificationItem {
@@ -68,70 +62,99 @@ const EXAMPLES = [
 
 export default function App() {
   const [devices, setDevices] = useState<Device[]>([]);
-  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [historyVersion, setHistoryVersion] = useState(0);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [code, setCode] = useState("ENCENDER luz_sala");
   const [response, setResponse] = useState<ExecuteResponse | null>(null);
-  const [activeTab, setActiveTab] = useState<"resumen" | "tokens" | "ast" | "ir">("resumen");
+  const [activeTab, setActiveTab] = useState<"resumen" | "tokens" | "ast" | "semantica" | "ir">("resumen");
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(true);
+  const [savingSensor, setSavingSensor] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [sensorError, setSensorError] = useState<string | null>(null);
+  const operationPending = useRef(false);
+  const refreshId = useRef(0);
+  const busy = loading || refreshing || savingSensor !== null;
 
-  const fetchAll = async () => {
+  const fetchAll = useCallback(async (signal?: AbortSignal) => {
+    const id = ++refreshId.current;
+    setRefreshing(true);
+    setLoadError(null);
     try {
-      const [devRes, histRes, notifRes] = await Promise.all([
-        fetch(`${API_URL}/api/devices`),
-        fetch(`${API_URL}/api/history`),
-        fetch(`${API_URL}/api/notifications`),
+      const [nextDevices, nextNotifications] = await Promise.all([
+        requestJson<Device[]>(`${API_URL}/api/devices`, { signal }),
+        requestJson<NotificationItem[]>(`${API_URL}/api/notifications`, { signal }),
       ]);
-      if (!devRes.ok || !histRes.ok || !notifRes.ok) {
-        throw new Error("La API devolvió una respuesta con error.");
+      if (!signal?.aborted && id === refreshId.current) {
+        setDevices(nextDevices);
+        setNotifications(nextNotifications);
       }
-      setDevices(await devRes.json());
-      setHistory(await histRes.json());
-      setNotifications(await notifRes.json());
     } catch (err) {
-      console.error("Error conectando con la API:", err);
+      if (!signal?.aborted && id === refreshId.current) setLoadError(errorMessage(err));
+    } finally {
+      if (!signal?.aborted && id === refreshId.current) setRefreshing(false);
     }
-  };
-
-  useEffect(() => {
-    fetchAll();
   }, []);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchAll(controller.signal);
+    return () => controller.abort();
+  }, [fetchAll]);
+
+  const handleRefresh = () => {
+    setSensorError(null);
+    setHistoryVersion((version) => version + 1);
+    void fetchAll();
+  };
+
   const handleExecute = async () => {
-    if (!code.trim()) return;
+    if (!code.trim() || operationPending.current) return;
+    operationPending.current = true;
     setLoading(true);
+    setResponse(null);
+    setActiveTab("resumen");
     try {
-      const res = await fetch(`${API_URL}/api/execute`, {
+      const data = await requestJson<ExecuteResponse>(`${API_URL}/api/execute`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code }),
       });
-      if (!res.ok) {
-        throw new Error("El servidor no pudo procesar la solicitud.");
-      }
-      const data: ExecuteResponse = await res.json();
       setResponse(data);
       if (data.devices) setDevices(data.devices);
-      await fetchAll();
-    } catch {
+    } catch (err) {
       setResponse({
         success: false,
-        error_type: "ConnectionError",
-        error_message: "No se pudo conectar con el servidor backend.",
+        error_type: err instanceof ApiError ? "RequestError" : "ConnectionError",
+        error_message: errorMessage(err),
         devices,
       });
     } finally {
+      setHistoryVersion((version) => version + 1);
+      await fetchAll();
+      operationPending.current = false;
       setLoading(false);
     }
   };
 
   const handleSensorChange = async (name: string, value: number) => {
-    await fetch(`${API_URL}/api/devices/${name}/sensor`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ value }),
-    });
-    await fetchAll();
+    if (operationPending.current) return;
+    operationPending.current = true;
+    setSavingSensor(name);
+    setSensorError(null);
+    try {
+      await requestJson(`${API_URL}/api/devices/${encodeURIComponent(name)}/sensor`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ value }),
+      });
+    } catch (err) {
+      setSensorError(errorMessage(err));
+    } finally {
+      await fetchAll();
+      operationPending.current = false;
+      setSavingSensor(null);
+    }
   };
 
   const isPositiveState = (state: string | number) =>
@@ -153,6 +176,17 @@ export default function App() {
           Abrir Mailpit (Correos) ↗
         </a>
       </header>
+
+      <div className="status-actions">
+        <button className="chip" onClick={handleRefresh} disabled={busy}>
+          {refreshing ? "Actualizando…" : "Actualizar panel"}
+        </button>
+        {savingSensor && <span role="status">Guardando {savingSensor}…</span>}
+      </div>
+      {loadError && <div className="error-box" role="alert">{loadError}</div>}
+      {sensorError && sensorError !== loadError && (
+        <div className="error-box" role="alert">{sensorError}</div>
+      )}
 
       {/* Panel visual de dispositivos */}
       <section className="card">
@@ -179,6 +213,8 @@ export default function App() {
                     type="range"
                     min={10}
                     max={45}
+                    aria-label={`Temperatura de ${dev.name}`}
+                    disabled={busy}
                     value={Number(dev.state)}
                     onChange={(e) => handleSensorChange(dev.name, Number(e.target.value))}
                   />
@@ -197,6 +233,7 @@ export default function App() {
       <div className="main-grid">
         <section className="card">
           <h2>Consola de Instrucciones</h2>
+          <p className="muted">Las condiciones SI se evalúan al ejecutar las instrucciones.</p>
           <div className="examples">
             {EXAMPLES.map((ex) => (
               <button
@@ -218,7 +255,7 @@ export default function App() {
           <button
             className="btn-execute"
             onClick={handleExecute}
-            disabled={loading}
+            disabled={busy || !code.trim()}
           >
             {loading ? "Ejecutando..." : "▶ EJECUTAR INSTRUCCIONES"}
           </button>
@@ -227,14 +264,19 @@ export default function App() {
         <section className="card">
           <h2>Salida y Pipeline del Compilador</h2>
           {!response ? (
-            <p className="muted">Ejecuta una instrucción para ver el análisis completo.</p>
-          ) : !response.success ? (
-            <div className="error-box">
+            <p className="muted" role="status">
+              {loading ? "Ejecutando instrucciones…" : "Ejecuta una instrucción para ver el análisis completo."}
+            </p>
+          ) : !response.results ? (
+            <div className="error-box" role="alert">
               <strong>{response.error_type}</strong>
               <p>{response.error_message}</p>
             </div>
           ) : (
             <>
+              {!response.success && (
+                <div className="error-box" role="alert">{response.error_message}</div>
+              )}
               <div className="tabs">
                 <button
                   className={activeTab === "resumen" ? "tab active" : "tab"}
@@ -255,6 +297,12 @@ export default function App() {
                   AST
                 </button>
                 <button
+                  className={activeTab === "semantica" ? "tab active" : "tab"}
+                  onClick={() => setActiveTab("semantica")}
+                >
+                  Semántica
+                </button>
+                <button
                   className={activeTab === "ir" ? "tab active" : "tab"}
                   onClick={() => setActiveTab("ir")}
                 >
@@ -264,7 +312,7 @@ export default function App() {
 
               {activeTab === "resumen" && (
                 <div className="output-box">
-                  <div className="badge-ok">Validación y ejecución exitosas</div>
+                  {response.success && <div className="badge-ok">Validación y ejecución exitosas</div>}
                   <ul>
                     {response.results?.map((r, i) => (
                       <li key={i}>{r}</li>
@@ -290,6 +338,12 @@ export default function App() {
               {activeTab === "ast" && (
                 <pre className="code-box">
                   {JSON.stringify(response.ast, null, 2)}
+                </pre>
+              )}
+
+              {activeTab === "semantica" && (
+                <pre className="code-box">
+                  {JSON.stringify(response.semantic_actions, null, 2)}
                 </pre>
               )}
 
@@ -325,27 +379,16 @@ export default function App() {
               {notifications.map((n) => (
                 <li key={n.id}>
                   <span>{n.message}</span>
+                  <time className="muted" dateTime={n.created_at}>
+                    {new Date(n.created_at).toLocaleString()}
+                  </time>
                 </li>
               ))}
             </ul>
           )}
         </section>
 
-        <section className="card">
-          <h2>Historial de Ejecuciones</h2>
-          {history.length === 0 ? (
-            <p className="muted">Sin historial todavía.</p>
-          ) : (
-            <ul className="list">
-              {history.slice(0, 8).map((h) => (
-                <li key={h.id} className={h.success ? "hist-ok" : "hist-err"}>
-                  <code>{h.command}</code>
-                  <small>{h.output}</small>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
+        <HistoryPanel key={historyVersion} apiUrl={API_URL} disabled={busy} />
       </div>
     </div>
   );

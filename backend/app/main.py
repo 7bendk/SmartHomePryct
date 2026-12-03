@@ -1,8 +1,11 @@
 import json
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException
+from datetime import timezone
+from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from sqlalchemy import update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .database import Base, engine, get_db, SessionLocal
@@ -78,12 +81,21 @@ def load_symbol_table_from_db(db: Session) -> dict:
     return table
 
 
-def save_symbol_table_to_db(db: Session, table: dict):
-    for name, info in table.items():
-        device = db.query(Device).filter(Device.name == name).first()
-        if device:
-            device.state = str(info["estado"])
-    db.commit()
+def save_symbol_table_to_db(db: Session, table: dict, original_states: dict, written_devices: list[str]):
+    """Prepara los cambios sin sobrescribir estados ajenos ni confirmar la transacción."""
+    for name in sorted(written_devices):
+        previous_state = original_states[name]
+        result = db.execute(
+            update(Device)
+            .where(Device.name == name, Device.state == str(previous_state))
+            .values(state=str(table[name]["estado"]))
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            raise HTTPException(
+                status_code=409,
+                detail=f"'{name}' cambió durante la ejecución. Actualiza los dispositivos y vuelve a intentarlo.",
+            )
 
 
 @app.get("/api/health")
@@ -116,15 +128,22 @@ def update_sensor(name: str, payload: SensorUpdateRequest, db: Session = Depends
 
 
 @app.get("/api/history")
-def get_history(db: Session = Depends(get_db)):
-    rows = db.query(ExecutionHistory).order_by(ExecutionHistory.id.desc()).limit(30).all()
+def get_history(
+    db: Session = Depends(get_db),
+    limit: int = Query(default=30, ge=1, le=100),
+    before_id: int | None = Query(default=None, ge=1),
+):
+    query = db.query(ExecutionHistory)
+    if before_id is not None:
+        query = query.filter(ExecutionHistory.id < before_id)
+    rows = query.order_by(ExecutionHistory.id.desc()).limit(limit).all()
     return [
         {
             "id": r.id,
             "command": r.command_text,
             "success": r.success,
             "output": r.output,
-            "created_at": r.created_at.isoformat(),
+            "created_at": r.created_at.replace(tzinfo=timezone.utc).isoformat(),
         }
         for r in rows
     ]
@@ -134,7 +153,7 @@ def get_history(db: Session = Depends(get_db)):
 def get_notifications(db: Session = Depends(get_db)):
     rows = db.query(Notification).order_by(Notification.id.desc()).limit(20).all()
     return [
-        {"id": r.id, "message": r.message, "created_at": r.created_at.isoformat()}
+        {"id": r.id, "message": r.message, "created_at": r.created_at.replace(tzinfo=timezone.utc).isoformat()}
         for r in rows
     ]
 
@@ -146,6 +165,7 @@ def execute_code(payload: CommandRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="La consola está vacía.")
 
     symbol_table = load_symbol_table_from_db(db)
+    original_states = {name: info["estado"] for name, info in symbol_table.items()}
 
     try:
         # 1. Análisis Léxico
@@ -167,32 +187,44 @@ def execute_code(payload: CommandRequest, db: Session = Depends(get_db)):
         # 6. Ejecución (Máquina Virtual)
         vm_result = VirtualMachine(symbol_table).execute(ir_optimized)
 
-        # 7. Persistir cambios de estado y notificaciones
-        save_symbol_table_to_db(db, symbol_table)
+        # 7. Guardar estados, notificaciones e historial en una sola transacción.
+        save_symbol_table_to_db(db, symbol_table, original_states, vm_result["dispositivos_escritos"])
         for msg in vm_result["notificaciones"]:
             db.add(Notification(message=msg))
 
-        # 8. Enviar correos vía Mailpit
+        pending_emails = vm_result["correos"]
+        history = ExecutionHistory(
+            command_text=code,
+            success=not pending_emails,
+            output="\n".join(vm_result["resultados"]),
+        )
+        db.add(history)
+        db.commit()
+
+        # 8. Enviar solo después de guardar la ejecución; SMTP no admite rollback.
         email_logs = []
-        for mail in vm_result["correos"]:
+        for mail in pending_emails:
             res = send_email_smtp(mail["destinatario"], mail["mensaje"])
             email_logs.append(res)
             vm_result["resultados"].append(res["detalle"])
 
-        # 9. Guardar en historial
-        db.add(
-            ExecutionHistory(
-                command_text=code,
-                success=True,
-                output="\n".join(vm_result["resultados"]),
-            )
-        )
-        db.commit()
+        success = all(mail["enviado"] for mail in email_logs)
+        if pending_emails:
+            history.success = success
+            history.output = "\n".join(vm_result["resultados"])
+            try:
+                db.commit()
+            except SQLAlchemyError as exc:
+                db.rollback()
+                raise HTTPException(
+                    status_code=503,
+                    detail="Las instrucciones se guardaron y se intentó enviar el correo, pero no se pudo actualizar su historial. Consulta Mailpit antes de repetir el envío.",
+                ) from exc
 
         return {
-            "success": True,
-            "error_type": None,
-            "error_message": None,
+            "success": success,
+            "error_type": None if success else "EmailDeliveryError",
+            "error_message": None if success else "Las instrucciones se guardaron, pero uno o más correos no pudieron enviarse.",
             "tokens": tokens_str,
             "ast": ast.to_dict(),
             "semantic_actions": semantic_actions,

@@ -58,6 +58,7 @@ body {
 }
 
 .card {
+  min-width: 0;
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -132,7 +133,7 @@ body {
 
 .main-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
   gap: 20px;
 }
 
@@ -179,6 +180,7 @@ body {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 12px;
 }
@@ -234,7 +236,7 @@ body {
 
 .ir-compare {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 10px;
 }
 
@@ -266,4 +268,39 @@ body {
 
 .muted {
   color: var(--muted);
+}
+
+.status-actions,
+.history-pagination {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.history-pagination {
+  justify-content: space-between;
+  margin-top: 14px;
+}
+
+button:disabled,
+input:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+time {
+  font-size: 0.8rem;
+}
+
+.list code,
+.list small {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 600px) {
+  .ir-compare {
+    grid-template-columns: 1fr;
+  }
 }
